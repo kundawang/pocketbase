@@ -122,10 +122,6 @@ func backupDelete(e *core.RequestEvent) error {
 }
 
 func backupRestore(e *core.RequestEvent) error {
-	if e.App.Store().Has(core.StoreKeyActiveBackup) {
-		return e.BadRequestError("Try again later - another backup/restore process has already been started.", nil)
-	}
-
 	key := e.Request.PathValue("key")
 
 	existsCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -143,7 +139,17 @@ func backupRestore(e *core.RequestEvent) error {
 		return e.BadRequestError("Missing or invalid backup file.", err)
 	}
 
+	// atomically acquire the backup lock before writing the response so that
+	// concurrent backup/restore requests are deterministically rejected
+	if !core.TryAcquireBackupLock(e.App, key) {
+		return e.BadRequestError("Try again later - another backup/restore process has already been started.", nil)
+	}
+
 	routine.FireAndForget(func() {
+		// always release the lock once the restore completes (no matter
+		// whether it succeeds or fails) so that it could be retried
+		defer core.ReleaseBackupLock(e.App)
+
 		// give some optimistic time to write the response before restarting the app
 		time.Sleep(1 * time.Second)
 
@@ -151,7 +157,7 @@ func backupRestore(e *core.RequestEvent) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
 
-		if err := e.App.RestoreBackup(ctx, key); err != nil {
+		if err := core.RestoreBackupLocked(e.App, ctx, key); err != nil {
 			e.App.Logger().Error("Failed to restore backup", "key", key, "error", err.Error())
 		}
 	})

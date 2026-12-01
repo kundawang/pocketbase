@@ -48,13 +48,23 @@ import (
 // it is possible the restore to fail during the `os.Rename` operations
 // (see https://github.com/pocketbase/pocketbase/issues/4647).
 func (app *BaseApp) RestoreBackup(ctx context.Context, name string) error {
-	if app.Store().Has(StoreKeyActiveBackup) {
+	if !TryAcquireBackupLock(app, name) {
 		return errors.New("try again later - another backup/restore operation has already been started")
 	}
+	defer ReleaseBackupLock(app)
 
-	app.Store().Set(StoreKeyActiveBackup, name)
-	defer app.Store().Remove(StoreKeyActiveBackup)
+	return RestoreBackupLocked(app, ctx, name)
+}
 
+// RestoreBackupLocked is similar to [App.RestoreBackup] but it doesn't manage
+// the backup lock on its own - the caller is expected to have already acquired
+// it (see [TryAcquireBackupLock]) and to be responsible for releasing it
+// (see [ReleaseBackupLock]) once the restore completes, no matter the outcome.
+//
+// This is primarily intended for cases where the lock has to be acquired
+// before the actual restore start, e.g. before returning an async "accepted"
+// response. In all other cases prefer [App.RestoreBackup].
+func RestoreBackupLocked(app App, ctx context.Context, name string) error {
 	event := new(BackupEvent)
 	event.App = app
 	event.Context = ctx

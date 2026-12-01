@@ -2,12 +2,15 @@ package core_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tests"
@@ -107,6 +110,80 @@ func TestRestoreBackup(t *testing.T) {
 	// missing backup
 	if err := app.RestoreBackup(context.Background(), "missing"); err == nil {
 		t.Fatal("Expected missing error, got nil")
+	}
+}
+
+func TestBackupRestoreLockConcurrency(t *testing.T) {
+	app, _ := tests.NewTestApp()
+	defer app.Cleanup()
+
+	// create a test backup to restore
+	if err := app.CreateBackup(context.Background(), "test"); err != nil {
+		t.Fatal("Failed to create test backup")
+	}
+
+	// blocking restore stub:
+	// the first restore blocks until released and then fails,
+	// subsequent restores (aka. retries) succeed
+	var stubCalls int32
+	stubStarted := make(chan struct{})
+	stubRelease := make(chan struct{})
+	app.OnBackupRestore().BindFunc(func(e *core.BackupEvent) error {
+		if atomic.AddInt32(&stubCalls, 1) == 1 {
+			close(stubStarted)
+			<-stubRelease
+			return errors.New("restore stub failure")
+		}
+		return nil // note: e.Next() is intentionally not called to skip the actual restore
+	})
+
+	// start a restore in the background - it should hold the backup lock
+	// while the restore stub is blocked
+	restoreDone := make(chan error, 1)
+	go func() {
+		restoreDone <- app.RestoreBackup(context.Background(), "test")
+	}()
+
+	select {
+	case <-stubStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Timed out waiting for the restore stub to start")
+	}
+
+	// a concurrent restore should be rejected
+	if err := app.RestoreBackup(context.Background(), "test"); err == nil {
+		t.Fatal("Expected concurrent restore to fail, got nil error")
+	}
+
+	// a concurrent backup create should be rejected too
+	if err := app.CreateBackup(context.Background(), "other"); err == nil {
+		t.Fatal("Expected concurrent create to fail, got nil error")
+	}
+
+	// release the restore stub with a failure
+	close(stubRelease)
+
+	select {
+	case err := <-restoreDone:
+		if err == nil {
+			t.Fatal("Expected the restore stub failure, got nil error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Timed out waiting for the restore to complete")
+	}
+
+	// the lock should have been released after the failure
+	if app.Store().Has(core.StoreKeyActiveBackup) {
+		t.Fatal("Expected the backup lock to be released after the failed restore")
+	}
+
+	// retrying the restore after the failure should succeed
+	if err := app.RestoreBackup(context.Background(), "test"); err != nil {
+		t.Fatal("Expected restore retry to succeed, got", err)
+	}
+
+	if app.Store().Has(core.StoreKeyActiveBackup) {
+		t.Fatal("Expected the backup lock to be released after the restore completion")
 	}
 }
 

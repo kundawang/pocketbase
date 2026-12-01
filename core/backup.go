@@ -14,6 +14,24 @@ const (
 	StoreKeyActiveBackup = "@activeBackup"
 )
 
+// TryAcquireBackupLock attempts to atomically mark name as the active
+// backup/restore process of the app.
+//
+// It returns false (without changing anything) if another backup/restore
+// process is already in progress.
+//
+// On success the caller MUST ensure that [ReleaseBackupLock] is called
+// once the process completes, no matter whether it succeeds or fails.
+func TryAcquireBackupLock(app App, name string) bool {
+	return app.Store().SetIfNotExists(StoreKeyActiveBackup, name)
+}
+
+// ReleaseBackupLock removes the active backup/restore process mark of the
+// app, allowing new backup/restore processes to be started.
+func ReleaseBackupLock(app App) {
+	app.Store().Remove(StoreKeyActiveBackup)
+}
+
 // generateBackupName generates a new backup name based on the app name and current date.
 func generateBackupName(app App, prefix string) string {
 	appName := inflector.Snakecase(app.Settings().Meta.AppName)

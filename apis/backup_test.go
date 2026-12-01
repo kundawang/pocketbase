@@ -4,11 +4,15 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
@@ -827,6 +831,122 @@ func TestBackupsRestore(t *testing.T) {
 	for _, scenario := range scenarios {
 		scenario.Test(t)
 	}
+}
+
+// -------------------------------------------------------------------
+
+func TestBackupRestoreConcurrency(t *testing.T) {
+	t.Parallel()
+
+	app, _ := tests.NewTestApp()
+	defer app.Cleanup()
+
+	if err := createTestBackups(app); err != nil {
+		t.Fatal(err)
+	}
+
+	// blocking restore stub:
+	// the first restore blocks until released and then fails,
+	// subsequent restores (aka. retries) fail right away
+	var stubCalls int32
+	stubStarted := make(chan struct{})
+	stubRelease := make(chan struct{})
+	app.OnBackupRestore().BindFunc(func(e *core.BackupEvent) error {
+		if atomic.AddInt32(&stubCalls, 1) == 1 {
+			close(stubStarted)
+			<-stubRelease
+		}
+		// note: e.Next() is intentionally not called to skip the actual restore
+		return errors.New("restore stub failure")
+	})
+
+	// build the test router
+	baseRouter, err := apis.NewRouter(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	serveEvent := new(core.ServeEvent)
+	serveEvent.App = app
+	serveEvent.Router = baseRouter
+
+	var mux http.Handler
+	err = app.OnServe().Trigger(serveEvent, func(e *core.ServeEvent) error {
+		var err error
+		mux, err = e.Router.BuildMux()
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const superuserToken = "eyJhbGciOiJIUzI1NiJ9.eyJpZCI6InN5d2JoZWNuaDQ2cmhtMCIsInR5cGUiOiJhdXRoIiwiY29sbGVjdGlvbklkIjoicGJjXzMxNDI2MzU4MjMiLCJleHAiOjI1MjQ2MDQ0NjEsInJlZnJlc2hhYmxlIjp0cnVlfQ.UXgO3j-0BumcugrFjbd7j0M4MQvbrLggLlcu_YNGjoY"
+
+	doRequest := func(method, url string, body io.Reader) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, url, body)
+		req.Header.Set("content-type", "application/json")
+		req.Header.Set("Authorization", superuserToken)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	waitForLockRelease := func() {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for app.Store().Has(core.StoreKeyActiveBackup) {
+			if time.Now().After(deadline) {
+				t.Fatal("Timed out waiting for the backup lock to be released")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	// the first restore request should be accepted and the backup lock
+	// should already be acquired by the time the response is returned
+	res := doRequest(http.MethodPost, "/api/backups/test1.zip/restore", nil)
+	if res.Code != http.StatusNoContent {
+		t.Fatalf("Expected first restore status 204, got %d", res.Code)
+	}
+
+	// wait for the background restore process to actually start
+	select {
+	case <-stubStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Timed out waiting for the background restore to start")
+	}
+
+	// a concurrent restore request should be rejected
+	res = doRequest(http.MethodPost, "/api/backups/test2.zip/restore", nil)
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("Expected concurrent restore status 400, got %d", res.Code)
+	}
+
+	// a concurrent backup create request should be rejected too
+	res = doRequest(http.MethodPost, "/api/backups", strings.NewReader(`{"name":"concurrent.zip"}`))
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("Expected concurrent create status 400, got %d", res.Code)
+	}
+
+	// the backup that is currently being restored shouldn't be deletable
+	res = doRequest(http.MethodDelete, "/api/backups/test1.zip", nil)
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("Expected in-use backup delete status 400, got %d", res.Code)
+	}
+
+	// release the restore stub with a failure
+	close(stubRelease)
+
+	// the lock should be released once the failed restore completes
+	waitForLockRelease()
+
+	// retrying the restore after the failure should be accepted again
+	res = doRequest(http.MethodPost, "/api/backups/test1.zip/restore", nil)
+	if res.Code != http.StatusNoContent {
+		t.Fatalf("Expected restore retry status 204, got %d", res.Code)
+	}
+
+	waitForLockRelease()
 }
 
 // -------------------------------------------------------------------

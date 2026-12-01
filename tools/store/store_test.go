@@ -5,6 +5,8 @@ import (
 	"encoding/json/v2"
 	"slices"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/pocketbase/pocketbase/tools/store"
@@ -267,6 +269,48 @@ func TestSet(t *testing.T) {
 		if val != v {
 			t.Errorf("Expected %v, got %v for key %q", v, val, k)
 		}
+	}
+}
+
+func TestSetIfNotExists(t *testing.T) {
+	s := store.Store[string, int]{}
+
+	// set on empty store
+	if ok := s.SetIfNotExists("test", 1); !ok {
+		t.Fatal("Expected true when setting a missing key, got false")
+	}
+
+	if v := s.Get("test"); v != 1 {
+		t.Fatalf("Expected test value 1, got %d", v)
+	}
+
+	// existing key shouldn't be overwritten
+	if ok := s.SetIfNotExists("test", 2); ok {
+		t.Fatal("Expected false when setting an existing key, got true")
+	}
+
+	if v := s.Get("test"); v != 1 {
+		t.Fatalf("Expected test value to remain 1, got %d", v)
+	}
+
+	// concurrent sets - exactly one should succeed
+	total := 100
+	var wg sync.WaitGroup
+	var succeeded int64
+
+	for i := 0; i < total; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if s.SetIfNotExists("concurrent", 1) {
+				atomic.AddInt64(&succeeded, 1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if succeeded != 1 {
+		t.Fatalf("Expected exactly 1 successful concurrent set, got %d", succeeded)
 	}
 }
 

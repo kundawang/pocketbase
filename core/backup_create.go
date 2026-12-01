@@ -65,12 +65,10 @@ var errIsDir = errors.New("the specified path is a directory and not a regular f
 // acceptable trade-off between performance and correctness because in
 // the worst case there will be some unused storage files in the backup that don't do any harm.
 func (app *BaseApp) CreateBackup(ctx context.Context, name string) error {
-	if app.Store().Has(StoreKeyActiveBackup) {
+	if !TryAcquireBackupLock(app, name) {
 		return errors.New("try again later - another backup/restore operation has already been started")
 	}
-
-	app.Store().Set(StoreKeyActiveBackup, name)
-	defer app.Store().Remove(StoreKeyActiveBackup)
+	defer ReleaseBackupLock(app)
 
 	startTime := time.Now()
 

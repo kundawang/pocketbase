@@ -162,6 +162,29 @@ func (s *Store[K, T]) Set(key K, value T) {
 	s.data[key] = value
 }
 
+// SetIfNotExists sets a new value for key only if key doesn't already
+// exist in the store.
+//
+// The check-and-set is performed atomically.
+//
+// It returns false (leaving the store unchanged) if key already exists.
+func (s *Store[K, T]) SetIfNotExists(key K, value T) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.data == nil {
+		s.data = make(map[K]T)
+	}
+
+	if _, ok := s.data[key]; ok {
+		return false
+	}
+
+	s.data[key] = value
+
+	return true
+}
+
 // SetFunc sets (or overwrite if already exists) a new value resolved
 // from the function callback for the provided key.
 //
