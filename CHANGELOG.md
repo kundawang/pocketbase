@@ -1,5 +1,7 @@
 ## v0.40.6 (WIP)
 
+- Fixed concurrent executions of the same cron job (e.g. rapid manual "Run" clicks overlapping with a scheduled tick or a previous still-running run) by adding a per-job single-flight state shared by the scheduler and the `POST /api/crons/{id}` manual trigger. Conflicting manual triggers now return `409 Conflict` with an explicit "already running" message instead of starting another execution; the running state is released when the job finishes or panics, and jobs are mutually independent so a long-running job never blocks other jobs. The `Jobs` list payload and cron expressions are unchanged.
+
 - @todo Replaced the GitHub update command with update from the new host.
 
 - Updated `modernc.org/sqlite` to 1.61.0 _([SQLite 3.54.1](https://sqlite.org/src/timeline?from=version-3.54.0&to=version-3.54.1&y=ci))_.

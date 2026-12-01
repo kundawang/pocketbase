@@ -1,6 +1,7 @@
 package apis
 
 import (
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -8,7 +9,6 @@ import (
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tools/cron"
 	"github.com/pocketbase/pocketbase/tools/router"
-	"github.com/pocketbase/pocketbase/tools/routine"
 )
 
 // bindCronApi registers the crons api endpoint.
@@ -51,9 +51,21 @@ func cronRun(e *core.RequestEvent) error {
 		return e.NotFoundError("Missing or invalid cron job", nil)
 	}
 
-	routine.FireAndForget(func() {
-		foundJob.Run()
-	})
+	// Use the same per-job single-flight entry as the scheduler
+	// (Cron.runDue -> Job.Run). The claim happens atomically in this
+	// request goroutine so that a concurrent manual click or a
+	// overlapping scheduled tick is reported as a conflict instead of
+	// starting another execution of the same job.
+	//
+	// The actual job function is executed in a recovered background
+	// goroutine, preserving the original fire-and-forget 204 behavior.
+	if !foundJob.TryRunAsync() {
+		return e.Error(
+			http.StatusConflict,
+			fmt.Sprintf("Cron job %q is already running and its concurrent execution was skipped.", cronId),
+			nil,
+		)
+	}
 
 	return e.NoContent(http.StatusNoContent)
 }
