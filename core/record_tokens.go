@@ -33,29 +33,57 @@ var (
 	ErrMissingSigningKey = errors.New("missing or invalid signing key")
 )
 
+// MaxStaticAuthTokenDuration is the maximum supported custom static auth token duration.
+//
+// It is the same as the max allowed auth token duration from the collection settings
+// (~3y) and serves as an upper bound for the custom duration argument of
+// [Record.NewStaticAuthToken] to prevent seconds -> [time.Duration] overflows
+// (e.g. overflowing values would otherwise wrap around to a negative duration
+// and silently fallback to the collection default duration).
+const MaxStaticAuthTokenDuration = 94670856 * time.Second // ~3y
+
 // NewStaticAuthToken generates and returns a new static record authentication token.
 //
 // Static auth tokens are similar to the regular auth tokens, but are
 // non-refreshable and support custom duration.
 //
 // Zero or negative duration will fallback to the duration from the auth collection settings.
+//
+// Durations greater than [MaxStaticAuthTokenDuration] are clamped to it.
 func (m *Record) NewStaticAuthToken(duration time.Duration) (string, error) {
-	return m.newAuthToken(duration, false)
+	token, _, err := m.NewStaticAuthTokenWithExpiration(duration)
+	return token, err
+}
+
+// NewStaticAuthTokenWithExpiration is the same as [Record.NewStaticAuthToken]
+// but it also returns the token's actual expiration time (UTC).
+//
+// The returned expiration always matches the token "exp" claim, including
+// when a zero or negative duration fallbacks to the auth collection settings.
+func (m *Record) NewStaticAuthTokenWithExpiration(duration time.Duration) (string, time.Time, error) {
+	return m.newAuthTokenWithExpiration(duration, false)
 }
 
 // NewAuthToken generates and returns a new record authentication token.
 func (m *Record) NewAuthToken() (string, error) {
-	return m.newAuthToken(0, true)
+	token, _, err := m.newAuthTokenWithExpiration(0, true)
+	return token, err
 }
 
-func (m *Record) newAuthToken(duration time.Duration, refreshable bool) (string, error) {
+// NewAuthTokenWithExpiration is the same as [Record.NewAuthToken]
+// but it also returns the token's actual expiration time (UTC).
+func (m *Record) NewAuthTokenWithExpiration() (string, time.Time, error) {
+	return m.newAuthTokenWithExpiration(0, true)
+}
+
+func (m *Record) newAuthTokenWithExpiration(duration time.Duration, refreshable bool) (string, time.Time, error) {
 	if !m.Collection().IsAuth() {
-		return "", ErrNotAuthRecord
+		return "", time.Time{}, ErrNotAuthRecord
 	}
 
 	key := (m.TokenKey() + m.Collection().AuthToken.Secret)
 	if key == "" {
-		return "", ErrMissingSigningKey
+		return "", time.Time{}, ErrMissingSigningKey
 	}
 
 	claims := jwt.MapClaims{
@@ -69,7 +97,13 @@ func (m *Record) newAuthToken(duration time.Duration, refreshable bool) (string,
 		duration = m.Collection().AuthToken.DurationTime()
 	}
 
-	return security.NewJWT(claims, key, duration)
+	// note: static tokens support custom duration but it is still bounded to
+	// prevent an overflowed custom value to result in an unintended expiration
+	if duration > MaxStaticAuthTokenDuration {
+		duration = MaxStaticAuthTokenDuration
+	}
+
+	return security.NewJWTWithExpiration(claims, key, duration)
 }
 
 // NewVerificationToken generates and returns a new record verification token.

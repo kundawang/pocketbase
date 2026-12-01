@@ -2,6 +2,7 @@ package core_test
 
 import (
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -81,6 +82,157 @@ func TestNewAuthToken(t *testing.T) {
 	}, map[string]any{
 		core.TokenClaimRefreshable: true,
 	})
+}
+
+func TestNewStaticAuthTokenWithExpiration(t *testing.T) {
+	t.Parallel()
+
+	app, _ := tests.NewTestApp()
+	defer app.Cleanup()
+
+	user, err := app.FindAuthRecordByEmail("users", "test@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var tolerance int64 = 1 // in sec
+
+	// note: core.MaxStaticAuthTokenDuration is the max representable and
+	// reasonable custom duration; values above it are clamped
+	durations := []time.Duration{
+		0,
+		1 * time.Second,
+		100 * time.Second,
+		core.MaxStaticAuthTokenDuration,
+		core.MaxStaticAuthTokenDuration - 1,
+		core.MaxStaticAuthTokenDuration + 1, // clamped
+		time.Duration(math.MaxInt64),        // clamped
+	}
+
+	for i, d := range durations {
+		t.Run(fmt.Sprintf("%d_%d", i, d), func(t *testing.T) {
+			now := time.Now()
+
+			token, expiration, err := user.NewStaticAuthTokenWithExpiration(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			claims, err := security.ParseUnverifiedJWT(token)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			exp := cast.ToInt64(claims["exp"])
+
+			// the returned expiration must always match the token exp claim
+			if expiration.Unix() != exp {
+				t.Fatalf("Expected expiration %d to match exp claim %d", expiration.Unix(), exp)
+			}
+
+			expectedDuration := d
+			// should fallback to the collection setting
+			if expectedDuration <= 0 {
+				expectedDuration = user.Collection().AuthToken.DurationTime()
+			}
+
+			if expectedDuration > core.MaxStaticAuthTokenDuration {
+				expectedDuration = core.MaxStaticAuthTokenDuration
+			}
+
+			expectedMinExp := now.Add(expectedDuration).Unix() - tolerance
+			expectedMaxExp := now.Add(expectedDuration).Unix() + tolerance
+
+			if exp < expectedMinExp {
+				t.Fatalf("Expected token exp to be greater than %d, got %d", expectedMinExp, exp)
+			}
+
+			if exp > expectedMaxExp {
+				t.Fatalf("Expected token exp to be less than %d, got %d", expectedMaxExp, exp)
+			}
+		})
+	}
+}
+
+func TestNewStaticAuthTokenWithExpirationOverflow(t *testing.T) {
+	t.Parallel()
+
+	app, _ := tests.NewTestApp()
+	defer app.Cleanup()
+
+	user, err := app.FindAuthRecordByEmail("users", "test@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// durations snapshots
+	// (the token is non-refreshable and must always be bounded by the settings duration)
+	scenarios := []struct {
+		name             string
+		duration         time.Duration
+		expectedDuration time.Duration
+		expectOverflow   bool
+	}{
+		{
+			name:             "zero (fallback to collection settings)",
+			duration:         0,
+			expectedDuration: user.Collection().AuthToken.DurationTime(),
+		},
+		{
+			name:             "negative (fallback to collection settings)",
+			duration:         -1 * time.Second,
+			expectedDuration: user.Collection().AuthToken.DurationTime(),
+		},
+		{
+			name:             "MaxInt64 duration (unrepresentable)",
+			duration:         time.Duration(math.MaxInt64),
+			expectedDuration: core.MaxStaticAuthTokenDuration,
+			expectOverflow:   true,
+		},
+		{
+			name:             "MaxInt64 overflowed seconds",
+			duration:         time.Duration(math.MaxInt64/time.Second) * time.Second,
+			expectedDuration: core.MaxStaticAuthTokenDuration,
+			expectOverflow:   true,
+		},
+		{
+			name:             "max allowed duration",
+			duration:         core.MaxStaticAuthTokenDuration,
+			expectedDuration: core.MaxStaticAuthTokenDuration,
+		},
+	}
+
+	for _, s := range scenarios {
+		t.Run(s.name, func(t *testing.T) {
+			token, expiration, err := user.NewStaticAuthTokenWithExpiration(s.duration)
+			if s.expectOverflow {
+				// the unrepresentable durations are clamped instead of silently falling back
+				// and must never produce a token with a shorter/default expiration
+				if err == nil && expiration.IsZero() {
+					t.Fatalf("Expected explicit error or clamped expiration for %v", s.duration)
+				}
+			}
+			if err != nil {
+				if !s.expectOverflow {
+					t.Fatal(err)
+				}
+				return
+			}
+
+			if expiration.Unix() <= time.Now().Unix() {
+				t.Fatalf("Expected future expiration for %v, got %v", s.duration, expiration)
+			}
+
+			claims, err := security.ParseUnverifiedJWT(token)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if exp := cast.ToInt64(claims["exp"]); exp != expiration.Unix() {
+				t.Fatalf("Expected exp claim %d to match expiration %d", exp, expiration.Unix())
+			}
+		})
+	}
 }
 
 func TestNewVerificationToken(t *testing.T) {

@@ -183,3 +183,72 @@ func TestNewJWT(t *testing.T) {
 		})
 	}
 }
+
+func TestNewJWTWithExpiration(t *testing.T) {
+	scenarios := []struct {
+		name     string
+		claims   jwt.MapClaims
+		key      string
+		duration time.Duration
+		// expected distance between the returned expiration and ~now
+		expectedExpGap time.Duration
+	}{
+		{"zero duration", jwt.MapClaims{}, "test", 0, 0},
+		{"10 seconds duration", jwt.MapClaims{}, "test", 10 * time.Second, 10 * time.Second},
+		{"non-empty, 10 seconds duration", jwt.MapClaims{"name": "test"}, "test", 10 * time.Second, 10 * time.Second},
+		{"non-empty, payload overridden exp", jwt.MapClaims{"name": "test", "exp": float64(123)}, "test", 10 * time.Second, 0},
+	}
+
+	for _, s := range scenarios {
+		t.Run(s.name, func(t *testing.T) {
+			before := time.Now()
+
+			token, expiration, tokenErr := security.NewJWTWithExpiration(s.claims, s.key, s.duration)
+			if tokenErr != nil {
+				t.Fatalf("Expected no error, got %v", tokenErr)
+			}
+
+			if expiration.IsZero() {
+				t.Fatalf("Expected non-zero expiration, got %v", expiration)
+			}
+
+			// note: not using security.ParseUnverifiedJWT because it also validates
+			// the exp claim and some scenarios intentionally generate past exp tokens
+			claims := jwt.MapClaims{}
+			if _, _, err := new(jwt.Parser).ParseUnverified(token, claims); err != nil {
+				t.Fatalf("Expected parse to succeed, got %v", err)
+			}
+
+			// the returned expiration must always match the token exp claim
+			expUnix := int64(claims["exp"].(float64))
+			if expiration.Unix() != expUnix {
+				t.Fatalf("Expected expiration %d to match exp claim %d", expiration.Unix(), expUnix)
+			}
+
+			// the payload exp takes precedence over the duration argument
+			if s.name == "non-empty, payload overridden exp" {
+				if expUnix != 123 {
+					t.Fatalf("Expected payload exp claim 123, got %d", expUnix)
+				}
+				return
+			}
+
+			expectedExp := before.Add(s.expectedExpGap).Unix()
+			// note: allow 1s tolerance because of the exp seconds truncation
+			if expUnix < expectedExp-1 || expUnix > expectedExp+1 {
+				t.Fatalf("Expected exp claim ~%d (±1s), got %d", expectedExp, expUnix)
+			}
+		})
+	}
+
+	t.Run("invalid payload exp", func(t *testing.T) {
+		_, _, err := security.NewJWTWithExpiration(
+			jwt.MapClaims{"name": "test", "exp": "invalid"},
+			"test",
+			10*time.Second,
+		)
+		if err == nil {
+			t.Fatal("Expected error for invalid payload exp claim")
+		}
+	})
+}

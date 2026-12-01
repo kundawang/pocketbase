@@ -7,6 +7,15 @@ import (
 	"github.com/pocketbase/pocketbase/core"
 )
 
+// maxImpersonateDuration is the maximum allowed custom impersonate token duration
+// (in seconds).
+//
+// It matches the max auth token duration from the collection settings (see TokenConfig)
+// and, more importantly, it is well within [time.Duration]'s max representable value
+// (time.Duration(math.MaxInt64) is ~292y while ~3y is the intended upper limit for
+// an impersonate token).
+const maxImpersonateDuration int64 = 94670856 // ~3y
+
 // note: for now allow superusers but it may change in the future to allow access
 // also to users with "Manage API" rule access depending on the use cases that will arise
 func recordAuthImpersonate(e *core.RequestEvent) error {
@@ -32,12 +41,15 @@ func recordAuthImpersonate(e *core.RequestEvent) error {
 		return e.BadRequestError("An error occurred while validating the submitted data.", err)
 	}
 
-	token, err := record.NewStaticAuthToken(time.Duration(form.Duration) * time.Second)
+	// note: form.Duration is validated to be within [0, maxImpersonateDuration]
+	// before the conversion to avoid seconds -> time.Duration overflow that
+	// previously could silently fallback to the collection default duration
+	token, expiresAt, err := record.NewStaticAuthTokenWithExpiration(time.Duration(form.Duration) * time.Second)
 	if err != nil {
 		return e.InternalServerError("Failed to generate static auth token", err)
 	}
 
-	return recordAuthResponse(e, record, token, "", nil)
+	return recordAuthResponseWithExpiration(e, record, token, "", nil, expiresAt)
 }
 
 // -------------------------------------------------------------------
@@ -49,6 +61,10 @@ type impersonateForm struct {
 
 func (form *impersonateForm) validate() error {
 	return validation.ValidateStruct(form,
-		validation.Field(&form.Duration, validation.Min(0)),
+		// note: duration=0 means "fallback to the collection auth token duration"
+		validation.Field(&form.Duration,
+			validation.Min(int64(0)),
+			validation.Max(maxImpersonateDuration),
+		),
 	)
 }

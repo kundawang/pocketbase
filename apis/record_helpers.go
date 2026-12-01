@@ -43,6 +43,15 @@ func RecordAuthResponse(e *core.RequestEvent, authRecord *core.Record, authMetho
 }
 
 func recordAuthResponse(e *core.RequestEvent, authRecord *core.Record, token string, authMethod string, meta any) error {
+	return recordAuthResponseWithExpiration(e, authRecord, token, authMethod, meta, time.Time{})
+}
+
+// recordAuthResponseWithExpiration is the same as recordAuthResponse but
+// allows the caller to explicitly provide the token expiration time.
+//
+// A zero expiresAt means that no "expiresAt" field will be included in the
+// response (the token "exp" claim remains the source of truth).
+func recordAuthResponseWithExpiration(e *core.RequestEvent, authRecord *core.Record, token string, authMethod string, meta any, expiresAt time.Time) error {
 	if authRecord.IsSuperuser() {
 		allowedIPs := e.App.Settings().SuperuserIPs
 		if len(allowedIPs) > 0 && !isIPInList(allowedIPs, e.RealIP()) {
@@ -125,12 +134,21 @@ func recordAuthResponse(e *core.RequestEvent, authRecord *core.Record, token str
 		}
 
 		result := struct {
-			Meta   any          `json:"meta,omitempty"`
-			Record *core.Record `json:"record"`
-			Token  string       `json:"token"`
+			Meta      any             `json:"meta,omitempty"`
+			Record    *core.Record    `json:"record"`
+			Token     string          `json:"token"`
+			ExpiresAt *types.DateTime `json:"expiresAt,omitempty"`
 		}{
 			Token:  e.Token,
 			Record: e.Record,
+		}
+
+		// include the explicit token expiration only for the callers that
+		// requested it (e.g. the impersonate endpoint) to keep the other auth
+		// responses backward compatible
+		if !expiresAt.IsZero() {
+			v, _ := types.ParseDateTime(expiresAt)
+			result.ExpiresAt = &v
 		}
 
 		if e.Meta != nil {
