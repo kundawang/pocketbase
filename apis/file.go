@@ -15,8 +15,6 @@ import (
 	"github.com/pocketbase/pocketbase/tools/list"
 	"github.com/pocketbase/pocketbase/tools/router"
 	"github.com/spf13/cast"
-	"golang.org/x/sync/semaphore"
-	"golang.org/x/sync/singleflight"
 )
 
 var imageContentTypes = []string{"image/png", "image/jpg", "image/jpeg", "image/gif", "image/webp"}
@@ -34,11 +32,14 @@ func bindFileApi(app core.App, rg *router.RouterGroup[*core.RequestEvent]) {
 		maxWait = 60
 	}
 
-	api := fileApi{
-		thumbGenPending: new(singleflight.Group),
-		thumbGenSem:     semaphore.NewWeighted(maxWorkers),
-		thumbGenMaxWait: time.Duration(maxWait) * time.Second,
+	api := &fileApi{
+		// thumbGen coordinates the shared thumbnail generation tasks,
+		// including the concurrency limit and the max slot-wait duration.
+		thumbGen: newThumbGenerator(maxWorkers, time.Duration(maxWait)*time.Second),
 	}
+	// Use the app filesystem factory for the shared generation tasks so
+	// that a task owns its filesystem instance independent of any request.
+	api.newFilesystem = app.NewFilesystem
 
 	sub := rg.Group("/files")
 	sub.POST("/token", api.fileToken).Bind(RequireAuth())
@@ -46,17 +47,14 @@ func bindFileApi(app core.App, rg *router.RouterGroup[*core.RequestEvent]) {
 }
 
 type fileApi struct {
-	// thumbGenSem is a semaphore to prevent too much concurrent
-	// requests generating new thumbs at the same time.
-	thumbGenSem *semaphore.Weighted
+	// thumbGen deduplicates concurrent thumb generation requests and
+	// enforces the worker concurrency and max-wait configuration.
+	thumbGen *thumbGenerator
 
-	// thumbGenPending represents a group of currently pending
-	// thumb generation processes.
-	thumbGenPending *singleflight.Group
-
-	// thumbGenMaxWait is the maximum waiting time for starting a new
-	// thumb generation process.
-	thumbGenMaxWait time.Duration
+	// newFilesystem creates the filesystem instance used by a shared
+	// thumbnail generation task. It defaults to app.NewFilesystem and
+	// can be replaced in tests.
+	newFilesystem func() (*filesystem.System, error)
 }
 
 func (api *fileApi) fileToken(e *core.RequestEvent) error {
@@ -178,7 +176,7 @@ func (api *fileApi) download(e *core.RequestEvent) error {
 
 			// create a new thumb if it doesn't exist
 			if exists, _ := fsys.Exists(event.ServedPath); !exists {
-				if err := api.createThumb(e, fsys, originalPath, event.ServedPath, thumbSize); err != nil {
+				if err := api.createThumb(e.Request.Context(), originalPath, event.ServedPath, thumbSize); err != nil {
 					e.App.Logger().Warn(
 						"Fallback to original - failed to create thumb "+event.ServedName,
 						slog.Any("error", err),
@@ -216,28 +214,53 @@ func (api *fileApi) download(e *core.RequestEvent) error {
 	})
 }
 
+// createThumb waits for (and, on the first concurrent request for the same
+// thumbPath, starts) the shared thumbnail generation task.
+//
+// The provided ctx belongs to the current HTTP request: canceling it only
+// ends this request's wait. The shared generation itself is decoupled from
+// any request context and continues while other requests are waiting for it.
 func (api *fileApi) createThumb(
-	e *core.RequestEvent,
-	fsys *filesystem.System,
+	ctx context.Context,
 	originalPath string,
 	thumbPath string,
 	thumbSize string,
 ) error {
-	ch := api.thumbGenPending.DoChan(thumbPath, func() (any, error) {
-		ctx, cancel := context.WithTimeout(e.Request.Context(), api.thumbGenMaxWait)
-		defer cancel()
-
-		if err := api.thumbGenSem.Acquire(ctx, 1); err != nil {
-			return nil, err
+	return api.thumbGen.Wait(ctx, thumbPath, func(genCtx context.Context) error {
+		// Each shared generation owns its own filesystem instance so that
+		// it is independent of the requesting handlers' per-request
+		// filesystem instances (which are closed when those handlers return).
+		fsys, err := api.newFilesystem()
+		if err != nil {
+			return err
 		}
-		defer api.thumbGenSem.Release(1)
+		defer fsys.Close()
 
-		return nil, fsys.CreateThumb(originalPath, thumbPath, thumbSize)
+		// Bind the filesystem operations to the task lifetime so that an
+		// abandoned generation (all waiters canceled) cannot commit a
+		// partial thumb through the atomic temp-file rename.
+		fsys.SetContext(genCtx)
+
+		if err := fsys.CreateThumb(originalPath, thumbPath, thumbSize); err != nil {
+			// CreateThumb writes via a temp file and renames on close, but
+			// an encoding failure while the task is still active may still
+			// result in a committed partial target (the error path closes
+			// the writer normally). Remove the thumb key best-effort so
+			// that no half-finished artifact is ever served and the next
+			// request retries from a clean state.
+			//
+			// When the generation context is canceled the task was
+			// abandoned (all waiters went away): the atomic writer already
+			// refuses to commit in that case, and the registry entry may
+			// have been replaced by a retry task that now owns the key,
+			// so we must not delete anything here.
+			if genCtx.Err() == nil {
+				fsys.SetContext(context.Background())
+				_ = fsys.Delete(thumbPath)
+			}
+			return err
+		}
+
+		return nil
 	})
-
-	res := <-ch
-
-	api.thumbGenPending.Forget(thumbPath)
-
-	return res.Err
 }
