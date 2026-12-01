@@ -1,5 +1,6 @@
 ## v0.40.6 (WIP)
 
+- Added an optional per-authenticated-record rate limit mode for rate limit rules (`keyBy: "record"`). Authenticated requests are now counted by the verified auth record identity (`collection + record id`), while guests and requests without a valid token are still counted by the trusted IP; the default `keyBy`/`"ip"` behavior is unchanged. Record buckets are eagerly removed on account deletion, the limiter store is fully reset on settings reload, and the periodic cleanup reaps stale buckets so the in-memory maps cannot grow unbounded. The identity is derived solely from the validated auth token and never from client-supplied headers.
 - Minor grammar fixes.
 
 

@@ -82,6 +82,14 @@
             flex-wrap: nowrap;
         }
     }
+    .col-keyby {
+        width: 1px;
+        min-width: 175px;
+        white-space: nowrap;
+        .selected-container {
+            flex-wrap: nowrap;
+        }
+    }
     .col-action {
         width: 1px;
         min-width: 0;
@@ -92,6 +100,6 @@
 .rate-limit-table-wrapper {
     overflow: auto;
     .rate-limit-table {
-        min-width: 550px;
+        min-width: 760px;
     }
 }

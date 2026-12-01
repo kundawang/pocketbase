@@ -20,6 +20,15 @@ const (
 	rateLimitersStoreKey       = "__pbRateLimiters__"
 	rateLimitersCronKey        = "__pbRateLimitersCleanup__"
 	rateLimitersSettingsHookId = "__pbRateLimitersSettingsHook__"
+	rateLimitersRecordHookId   = "__pbRateLimitersRecordDeleteHook__"
+)
+
+// Bucket key namespaces. The prefixes ensure that an IP-derived key can
+// never collide with a record-derived one even if their raw values look
+// alike, and make the two identity sources explicitly distinguishable.
+const (
+	rateLimitKeyNamespaceIP     = "ip:"
+	rateLimitKeyNamespaceRecord = "rec:"
 )
 
 // rateLimit defines the global rate limit middleware.
@@ -175,8 +184,8 @@ func checkRateLimit(e *core.RequestEvent, rtId string, rule core.RateLimitRule) 
 		return nil
 	}
 
-	key := e.RealIP()
-	if key == "" {
+	key, ok := rateLimitClientKey(e, rule)
+	if !ok {
 		e.App.Logger().Warn("Empty rate limit client key")
 		return nil
 	}
@@ -186,6 +195,48 @@ func checkRateLimit(e *core.RequestEvent, rtId string, rule core.RateLimitRule) 
 	}
 
 	return nil
+}
+
+// rateLimitClientKey resolves the per-client bucket key for the request
+// according to the rule's KeyBy mode.
+//
+// In the default IP mode (KeyBy empty or "ip") the key is the trusted
+// RealIP. In record mode (KeyBy "record") an authenticated request is keyed
+// by the verified auth record's collection and id, while requests without a
+// valid auth record (guests) fall back to the trusted IP.
+//
+// The record identity is taken exclusively from RequestEvent.Auth, which is
+// populated by the auth-token middleware after validating the JWT against the
+// stored record; any client-supplied identity header is ignored. The returned
+// boolean is false when no stable identity can be resolved (the caller fails
+// open with a warning, matching the historical empty-IP behavior).
+func rateLimitClientKey(e *core.RequestEvent, rule core.RateLimitRule) (string, bool) {
+	if rule.KeyBy == core.RateLimitRuleKeyByRecord && e.Auth != nil {
+		collection := e.Auth.Collection()
+		if collection == nil || collection.Id == "" || e.Auth.Id == "" {
+			return "", false
+		}
+
+		return rateLimitRecordKey(collection.Id, e.Auth.Id), true
+	}
+
+	ip := e.RealIP()
+	if ip == "" {
+		return "", false
+	}
+
+	return rateLimitIPKey(ip), true
+}
+
+// rateLimitIPKey namespaces a trusted IP bucket key.
+func rateLimitIPKey(ip string) string {
+	return rateLimitKeyNamespaceIP + ip
+}
+
+// rateLimitRecordKey builds the namespaced collection+record identity key
+// used by the per-record rate limit mode.
+func rateLimitRecordKey(collectionId string, recordId string) string {
+	return rateLimitKeyNamespaceRecord + collectionId + ":" + recordId
 }
 
 func skipRateLimit(e *core.RequestEvent) bool {
@@ -211,6 +262,7 @@ func defaultRateLimitLabels(e *core.RequestEvent) []string {
 
 func destroyRateLimitersStore(app core.App) {
 	app.OnSettingsReload().Unbind(rateLimitersSettingsHookId)
+	app.OnRecordAfterDeleteSuccess().Unbind(rateLimitersRecordHookId)
 	app.Cron().Remove(rateLimitersCronKey)
 	app.Store().Remove(rateLimitersStoreKey)
 }
@@ -225,6 +277,23 @@ func initRateLimitersStore(app core.App) *store.Store[string, *rateLimiter] {
 		for _, limiter := range limiters {
 			limiter.clean()
 		}
+	})
+
+	// Actively drop the buckets of a deleted auth record so that account
+	// removal does not leave its per-record buckets in memory until the
+	// periodic cleanup runs. The cleanup cron remains the safety net for
+	// every other stale key (e.g. records removed outside the hook chain).
+	app.OnRecordAfterDeleteSuccess().Bind(&hook.Handler[*core.RecordEvent]{
+		Id: rateLimitersRecordHookId,
+		Func: func(e *core.RecordEvent) error {
+			if err := e.Next(); err != nil {
+				return err
+			}
+
+			purgeRateLimitRecordBuckets(e.App, e.Record)
+
+			return nil
+		},
 	})
 
 	app.OnSettingsReload().Bind(&hook.Handler[*core.SettingsReloadEvent]{
@@ -243,6 +312,33 @@ func initRateLimitersStore(app core.App) *store.Store[string, *rateLimiter] {
 	})
 
 	return store.New[string, *rateLimiter](nil)
+}
+
+// purgeRateLimitRecordBuckets removes the collection+record bucket key of
+// the deleted record from every rate limiter of the current store.
+//
+// It is safe to call when the rate limiter store has not been initialized
+// yet or was already destroyed by a settings reload.
+func purgeRateLimitRecordBuckets(app core.App, record *core.Record) {
+	if record == nil {
+		return
+	}
+
+	collection := record.Collection()
+	if collection == nil || collection.Id == "" || record.Id == "" {
+		return
+	}
+
+	limitersStore, ok := app.Store().Get(rateLimitersStoreKey).(*store.Store[string, *rateLimiter])
+	if !ok || limitersStore == nil {
+		return
+	}
+
+	key := rateLimitRecordKey(collection.Id, record.Id)
+
+	for _, limiter := range limitersStore.GetAll() {
+		limiter.deleteClient(key)
+	}
 }
 
 func newRateLimiter(maxAllowed int, intervalInSec int64, minDeleteIntervalInSec int64) *rateLimiter {
@@ -272,6 +368,21 @@ func (rt *rateLimiter) getClient(key string) (*rateClient, bool) {
 	rt.RUnlock()
 
 	return client, ok
+}
+
+// deleteClient removes the bucket for the specified key.
+//
+// It is used to eagerly discard buckets of deleted auth records.
+func (rt *rateLimiter) deleteClient(key string) bool {
+	rt.Lock()
+	defer rt.Unlock()
+
+	if _, ok := rt.clients[key]; !ok {
+		return false
+	}
+
+	delete(rt.clients, key)
+	return true
 }
 
 func (rt *rateLimiter) isAllowed(key string) bool {

@@ -54,6 +54,10 @@ function rateLimitInfoModal() {
                 null,
                 `In case of multiple rules with the same label but different target user audience (e.g. "guest" vs "auth"), only the matching audience rule is taken in consideration.`,
             ),
+            t.p(
+                null,
+                `The "Count by" option selects the bucket identity: "Trusted IP" (default) counts every request from the same trusted IP together, which is the legacy behavior and can share a quota between users behind a NAT. "Auth record" counts authenticated requests per verified auth record (collection + record id), so users behind the same IP get independent quotas; guests and requests without a valid token are still counted by their trusted IP and can never use an authenticated record's quota. The record identity is always taken from the validated auth token, never from client-supplied headers.`,
+            ),
             t.hr(),
             t.p(null, "The rate limit label could be in one of the following formats:"),
             t.ul(

@@ -686,6 +686,26 @@ const (
 	RateLimitRuleAudienceAuth  = "@auth"
 )
 
+// The allowed RateLimitRule.KeyBy values.
+const (
+	// RateLimitRuleKeyByIP counts requests by the trusted client IP
+	// (RequestEvent.RealIP). This is the default and preserves the
+	// historical rate limiting behavior for both guests and auth users.
+	RateLimitRuleKeyByIP = "ip"
+
+	// RateLimitRuleKeyByRecord counts authenticated requests by the
+	// verified auth record identity (collection id + record id).
+	//
+	// Requests without a valid authenticated record (guests, including
+	// requests with an invalid/expired token) are still counted by their
+	// trusted IP and can never share or borrow an authenticated bucket.
+	//
+	// The record identity is derived exclusively from the validated auth
+	// token loaded into RequestEvent.Auth; client-supplied identity
+	// headers are never trusted.
+	RateLimitRuleKeyByRecord = "record"
+)
+
 type RateLimitRule struct {
 	// Label is the identifier of the current rule.
 	//
@@ -706,6 +726,14 @@ type RateLimitRule struct {
 	//   - "@auth"  - only for authenticated users
 	Audience string `form:"audience" json:"audience"`
 
+	// KeyBy optionally selects the client identity used for the rate
+	// limit bucket key:
+	//   - "" or "ip"     - trusted client IP (default, legacy behavior)
+	//   - "record"       - authenticated requests are counted per auth
+	//                      record (collection + record id); guests are
+	//                      still counted by their trusted IP
+	KeyBy string `form:"keyBy" json:"keyBy"`
+
 	// Duration specifies the interval (in seconds) per which to reset
 	// the counted/accumulated rate limiter tokens.
 	Duration int64 `form:"duration" json:"duration"`
@@ -722,6 +750,10 @@ func (c RateLimitRule) Validate() error {
 		validation.Field(&c.Duration, validation.Required, validation.Min(1)),
 		validation.Field(&c.Audience,
 			validation.In(RateLimitRuleAudienceAll, RateLimitRuleAudienceGuest, RateLimitRuleAudienceAuth),
+		),
+		validation.Field(&c.KeyBy,
+			// empty keeps the historical IP-based behavior
+			validation.In("", RateLimitRuleKeyByIP, RateLimitRuleKeyByRecord),
 		),
 	)
 }

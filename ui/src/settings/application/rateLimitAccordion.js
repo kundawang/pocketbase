@@ -78,6 +78,12 @@ export function rateLimitAccordion(pageData) {
         { value: "@auth", label: "Auth only" },
     ];
 
+    const keyByOptions = [
+        { value: "", label: "Trusted IP" },
+        { value: "ip", label: "Trusted IP (explicit)" },
+        { value: "record", label: "Auth record (collection + id)" },
+    ];
+
     const accordionData = store({
         predefinedTags: basePredefinedTags,
         showMoreOptions: false,
@@ -186,6 +192,7 @@ export function rateLimitAccordion(pageData) {
             maxRequests: 200,
             duration: 3,
             audience: "",
+            keyBy: "",
         });
 
         // enable the rate limiter if this is the first rule that is being added
@@ -310,7 +317,7 @@ export function rateLimitAccordion(pageData) {
                                     { className: "col-requests" },
                                     "Max requests",
                                     t.br(),
-                                    t.small(null, "(per IP)"),
+                                    t.small(null, "(per client key)"),
                                 ),
                                 t.th(
                                     { className: "col-duration" },
@@ -319,6 +326,7 @@ export function rateLimitAccordion(pageData) {
                                     t.small(null, "(in seconds)"),
                                 ),
                                 t.th({ className: "col-audience" }, "Targeted users"),
+                                t.th({ className: "col-keyby" }, "Count by"),
                                 t.th({ className: "col-action" }),
                             ),
                         ),
@@ -407,6 +415,22 @@ export function rateLimitAccordion(pageData) {
                                                         value: () => rule.audience || "",
                                                         onchange: (selected) => {
                                                             rule.audience = selected?.[0]?.value;
+                                                        },
+                                                    }),
+                                                ),
+                                            ),
+                                            t.td(
+                                                { className: "col-keyby" },
+                                                t.div(
+                                                    { className: "field" },
+                                                    app.components.select({
+                                                        name: "rateLimits.rules." + i + ".keyBy",
+                                                        className: "inline-error",
+                                                        options: keyByOptions,
+                                                        required: true,
+                                                        value: () => rule.keyBy || "",
+                                                        onchange: (selected) => {
+                                                            rule.keyBy = selected?.[0]?.value || "";
                                                         },
                                                     }),
                                                 ),

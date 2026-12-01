@@ -717,6 +717,42 @@ func TestRateLimitsConfigValidate(t *testing.T) {
 			},
 			[]string{},
 		},
+		{
+			"valid per-record keyBy mode",
+			core.RateLimitsConfig{
+				Enabled: true,
+				Rules: []core.RateLimitRule{
+					{
+						Label:       "/rate/records",
+						Duration:    10,
+						MaxRequests: 5,
+						KeyBy:       core.RateLimitRuleKeyByRecord,
+					},
+					{
+						Label:       "/rate/ip",
+						Duration:    10,
+						MaxRequests: 5,
+						KeyBy:       core.RateLimitRuleKeyByIP,
+					},
+				},
+			},
+			[]string{},
+		},
+		{
+			"invalid keyBy mode",
+			core.RateLimitsConfig{
+				Enabled: true,
+				Rules: []core.RateLimitRule{
+					{
+						Label:       "/rate/bad",
+						Duration:    1,
+						MaxRequests: 2,
+						KeyBy:       "client-header",
+					},
+				},
+			},
+			[]string{"rules"},
+		},
 	}
 
 	for _, s := range scenarios {
@@ -926,7 +962,7 @@ func TestRateLimitRuleString(t *testing.T) {
 		{
 			"empty",
 			core.RateLimitRule{},
-			`{"label":"","audience":"","duration":0,"maxRequests":0}`,
+			`{"label":"","audience":"","keyBy":"","duration":0,"maxRequests":0}`,
 		},
 		{
 			"all fields",
@@ -936,7 +972,18 @@ func TestRateLimitRuleString(t *testing.T) {
 				MaxRequests: 2,
 				Audience:    core.RateLimitRuleAudienceAuth,
 			},
-			`{"label":"POST /a/b/","audience":"@auth","duration":1,"maxRequests":2}`,
+			`{"label":"POST /a/b/","audience":"@auth","keyBy":"","duration":1,"maxRequests":2}`,
+		},
+		{
+			"per-record keyBy",
+			core.RateLimitRule{
+				Label:       "users:create",
+				Duration:    5,
+				MaxRequests: 20,
+				Audience:    core.RateLimitRuleAudienceAuth,
+				KeyBy:       core.RateLimitRuleKeyByRecord,
+			},
+			`{"label":"users:create","audience":"@auth","keyBy":"record","duration":5,"maxRequests":20}`,
 		},
 	}
 
