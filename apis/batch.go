@@ -2,6 +2,7 @@ package apis
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	validation "github.com/pocketbase/ozzo-validation/v4"
@@ -173,113 +175,148 @@ type batchProcessor struct {
 	infoContext string
 	results     []*BatchRequestResult
 	failedIndex int
-	errCh       chan error
-	stopCh      chan struct{}
 }
 
 func (p *batchProcessor) Process(batch []*core.InternalRequest, timeout time.Duration) error {
 	p.results = make([]*BatchRequestResult, 0, len(batch))
 
-	if p.stopCh != nil {
-		close(p.stopCh)
-	}
-	p.stopCh = make(chan struct{}, 1)
-
-	if p.errCh != nil {
-		close(p.errCh)
-	}
-	p.errCh = make(chan error, 1)
+	// derive the batch context from the base request so that both the
+	// transaction timeout and the client connection close are propagated
+	// to all internal requests and their subsequent processing
+	ctx, cancel := context.WithTimeout(p.baseEvent.Request.Context(), timeout)
+	defer cancel()
 
 	return p.app.RunInTransaction(func(txApp core.App) error {
-		// used to interupts the recursive processing calls in case of a timeout or connection close
-		defer func() {
-			p.stopCh <- struct{}{}
-		}()
+		errCh := make(chan error, 1)
+
+		var wg sync.WaitGroup
 
 		routine.FireAndForget(func() {
-			err := p.process(txApp, batch, 0)
+			err := routine.SafeWrap(func() error {
+				err := p.process(ctx, txApp, batch, 0)
 
-			if err != nil {
-				err = validation.Errors{
-					"requests": validation.Errors{
-						strconv.Itoa(p.failedIndex): &BatchResponseError{
-							code:    "batch_request_failed",
-							message: "Batch request failed.",
-							err:     router.ToApiError(err),
+				if err != nil {
+					return validation.Errors{
+						"requests": validation.Errors{
+							strconv.Itoa(p.failedIndex): &BatchResponseError{
+								code:    "batch_request_failed",
+								message: "Batch request failed.",
+								err:     router.ToApiError(err),
+							},
 						},
-					},
+					}
 				}
-			}
 
-			// note: to avoid copying and due to the process recursion the final results order is reversed
-			if err == nil {
+				// note: to avoid copying and due to the process recursion the final results order is reversed
 				slices.Reverse(p.results)
-			}
 
-			p.errCh <- err
-		})
+				return nil
+			})()
+
+			errCh <- err
+		}, &wg)
+
+		// always wait for the already started internal requests to stop
+		// (and cancel the not yet started ones) before exiting the transaction
+		// to prevent the still running hooks and file operations from racing
+		// with the transaction rollback
+		defer func() {
+			cancel()
+			wg.Wait()
+		}()
 
 		select {
-		case responseErr := <-p.errCh:
-			return responseErr
-		case <-time.After(timeout):
-			// note: we don't return 408 Reques Timeout error because
-			// some browsers perform automatic retry behind the scenes
-			// which are hard to debug and unnecessary
-			return errors.New("batch transaction timeout")
-		case <-p.baseEvent.Request.Context().Done():
-			return errors.New("batch request interrupted")
+		case err := <-errCh:
+			if err == nil {
+				return nil // all requests completed successfully
+			}
+
+			// the stop may have been caused by the timeout/connection close,
+			// so report the interruption instead of a misleading request error
+			// (this also prevents a partially cancelled batch from being
+			// reported as successful)
+			if ctx.Err() != nil {
+				return p.cancellationError()
+			}
+
+			return err
+		case <-ctx.Done():
+			return p.cancellationError()
 		}
 	})
 }
 
-func (p *batchProcessor) process(activeApp core.App, batch []*core.InternalRequest, i int) error {
-	select {
-	case <-p.stopCh:
-		return nil
-	default:
-		if len(batch) == 0 {
-			return nil
-		}
+func (p *batchProcessor) cancellationError() error {
+	// note: we don't return 408 Request Timeout error because
+	// some browsers perform automatic retry behind the scenes
+	// which are hard to debug and unnecessary
+	if p.baseEvent.Request.Context().Err() != nil {
+		return errors.New("batch request interrupted")
+	}
 
-		result, err := processInternalRequest(
-			activeApp,
-			p.baseEvent,
-			batch[0],
-			p.infoContext,
-			func(_ any) error {
-				if len(batch) == 1 {
-					return nil
-				}
+	return errors.New("batch transaction timeout")
+}
 
-				err := p.process(activeApp, batch[1:], i+1)
+func (p *batchProcessor) process(ctx context.Context, activeApp core.App, batch []*core.InternalRequest, i int) error {
+	// don't start a new internal request if the batch was already cancelled
+	// (eg. timeout or client connection close)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-				// update the failed batch index (if not already)
-				if err != nil && p.failedIndex == 0 {
-					p.failedIndex = i + 1
-				}
-
-				return err
-			},
-		)
-
-		if err != nil {
-			return err
-		}
-
-		p.results = append(p.results, result)
-
+	if len(batch) == 0 {
 		return nil
 	}
+
+	result, err := processInternalRequest(
+		ctx,
+		activeApp,
+		p.baseEvent,
+		batch[0],
+		p.infoContext,
+		func(_ any) error {
+			if len(batch) == 1 {
+				return nil
+			}
+
+			// don't start the next internal request if the batch was cancelled
+			// while processing the current one
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+
+			err := p.process(ctx, activeApp, batch[1:], i+1)
+
+			// update the failed batch index (if not already)
+			if err != nil && p.failedIndex == 0 {
+				p.failedIndex = i + 1
+			}
+
+			return err
+		},
+	)
+
+	if err != nil {
+		return err
+	}
+
+	p.results = append(p.results, result)
+
+	return nil
 }
 
 func processInternalRequest(
+	ctx context.Context,
 	activeApp core.App,
 	baseEvent *core.RequestEvent,
 	ir *core.InternalRequest,
 	infoContext string,
 	optNext func(data any) error,
 ) (*BatchRequestResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	handle, params, ok := prepareInternalAction(activeApp, ir, optNext)
 	if !ok {
 		return nil, errors.New("unknown batch request action")
@@ -292,7 +329,9 @@ func processInternalRequest(
 		return nil, err
 	}
 
-	r, err := http.NewRequest(strings.ToUpper(ir.Method), ir.URL, buf)
+	// the request must inherit the batch context so that the internal handlers,
+	// their hooks and any related file operations can be cancelled
+	r, err := http.NewRequestWithContext(ctx, strings.ToUpper(ir.Method), ir.URL, buf)
 	if err != nil {
 		return nil, err
 	}

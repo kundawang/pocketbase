@@ -408,7 +408,7 @@ func sendOAuth2RecordCreateRequest(txApp core.App, e *core.RecordAuthWithOAuth2R
 	}
 
 	var createdRecord *core.Record
-	response, err := processInternalRequest(txApp, e.RequestEvent, ir, core.RequestInfoContextOAuth2, func(data any) error {
+	response, err := processInternalRequest(e.Request.Context(), txApp, e.RequestEvent, ir, core.RequestInfoContextOAuth2, func(data any) error {
 		createdRecord, _ = data.(*core.Record)
 
 		return nil

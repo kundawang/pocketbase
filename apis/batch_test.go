@@ -1,7 +1,9 @@
 package apis_test
 
 import (
+	"io"
 	"net/http"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +31,22 @@ func TestBatchRequest(t *testing.T) {
 		"requests.0.files",
 		"requests.0.files",
 		"requests[2].files",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// multipart payload with a single uploaded file used by the timeout tests
+	uploadFormData, uploadMp, err := tests.MockMultipartData(
+		map[string]string{
+			router.JSONPayloadKey: `{
+				"requests": [
+					{"method":"POST", "url":"/api/collections/demo3/records", "body": {"title": "batch_timeout_upload_1"}},
+					{"method":"POST", "url":"/api/collections/demo3/records", "body": {"title": "batch_timeout_upload_2"}}
+				]
+			}`,
+		},
+		"requests.0.files",
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -747,9 +765,293 @@ func TestBatchRequest(t *testing.T) {
 			ExpectedContent: []string{`"data":{}`},
 			ExpectedEvents:  map[string]int{"*": 0},
 		},
+		{
+			// The blocking hook is released only after the batch transaction timeout.
+			// The timed out request must not leak its post-hook processing (record create,
+			// validation, file upload, etc.) and the already blocked request must be
+			// finished before the transaction exit.
+			Name:   "timeout with blocking hook doesn't start the next request",
+			Method: http.MethodPost,
+			URL:    "/api/batch",
+			Headers: map[string]string{
+				// test@example.com, _superusers
+				"Authorization": "eyJhbGciOiJIUzI1NiJ9.eyJpZCI6InN5d2JoZWNuaDQ2cmhtMCIsInR5cGUiOiJhdXRoIiwiY29sbGVjdGlvbklkIjoicGJjXzMxNDI2MzU4MjMiLCJleHAiOjI1MjQ2MDQ0NjEsInJlZnJlc2hhYmxlIjp0cnVlfQ.UXgO3j-0BumcugrFjbd7j0M4MQvbrLggLlcu_YNGjoY",
+			},
+			Body: strings.NewReader(`{
+				"requests": [
+					{"method":"POST", "url":"/api/collections/demo2/records", "body": {"title": "batch_timeout_1"}},
+					{"method":"POST", "url":"/api/collections/demo2/records", "body": {"title": "batch_timeout_2"}},
+					{"method":"POST", "url":"/api/collections/demo2/records", "body": {"title": "batch_timeout_3"}}
+				]
+			}`),
+			BeforeTestFunc: func(t testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				app.Settings().Batch.Timeout = 1
+
+				// the hook is blocked well past the batch timeout to ensure that
+				// the transaction waits for it to stop before returning
+				BindBlockingBatchHook(t, app, "demo2", 2500*time.Millisecond)
+				app.Store().Set("batchTest_start", time.Now())
+			},
+			ExpectedStatus: 400,
+			ExpectedContent: []string{
+				`"data":{}`,
+			},
+			// only the first (blocked) internal request is started;
+			// the rest must never be reached and the blocked one must not
+			// continue with the record create after the timeout
+			ExpectedEvents: map[string]int{
+				"*":                        0,
+				"OnBatchRequest":           1,
+				"OnRecordCreateRequest":    1,
+				"OnRecordCreate":           0,
+				"OnModelCreate":            0,
+				"OnModelCreateExecute":     0,
+				"OnRecordCreateExecute":    0,
+				"OnRecordValidate":         0,
+				"OnModelValidate":          0,
+				"OnRecordAfterCreateError": 0,
+			},
+			AfterTestFunc: func(t testing.TB, app *tests.TestApp, res *http.Response) {
+				assertBatchWaitedForInFlightHook(t, app, 2500*time.Millisecond)
+
+				records, err := app.FindRecordsByFilter("demo2", `title~"batch_timeout"`, "", 0, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if len(records) != 0 {
+					t.Fatalf("Expected no records to be persisted, got %d", len(records))
+				}
+			},
+		},
+		{
+			// Same as above but with an uploaded file - the file must not be
+			// written to the storage after the batch timeout.
+			Name:   "timeout with file upload doesn't leave storage files",
+			Method: http.MethodPost,
+			URL:    "/api/batch",
+			Body:   uploadFormData,
+			Headers: map[string]string{
+				// test@example.com, _superusers
+				"Authorization": "eyJhbGciOiJIUzI1NiJ9.eyJpZCI6InN5d2JoZWNuaDQ2cmhtMCIsInR5cGUiOiJhdXRoIiwiY29sbGVjdGlvbklkIjoicGJjXzMxNDI2MzU4MjMiLCJleHAiOjI1MjQ2MDQ0NjEsInJlZnJlc2hhYmxlIjp0cnVlfQ.UXgO3j-0BumcugrFjbd7j0M4MQvbrLggLlcu_YNGjoY",
+				"Content-Type":  uploadMp.FormDataContentType(),
+			},
+			BeforeTestFunc: func(t testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				app.Settings().Batch.Timeout = 1
+
+				BindBlockingBatchHook(t, app, "demo3", 2500*time.Millisecond)
+				app.Store().Set("batchTest_start", time.Now())
+			},
+			ExpectedStatus: 400,
+			ExpectedContent: []string{
+				`"data":{}`,
+			},
+			ExpectedEvents: map[string]int{
+				"*":                     0,
+				"OnBatchRequest":        1,
+				"OnRecordCreateRequest": 1,
+				"OnModelCreate":         0,
+				"OnRecordCreate":        0,
+			},
+			AfterTestFunc: func(t testing.TB, app *tests.TestApp, res *http.Response) {
+				assertBatchWaitedForInFlightHook(t, app, 2500*time.Millisecond)
+
+				records, err := app.FindRecordsByFilter("demo3", `title~"batch_timeout_upload"`, "", 0, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if len(records) != 0 {
+					t.Fatalf("Expected no records to be persisted, got %d", len(records))
+				}
+
+				// ensure that the uploaded file was not written to the storage
+				fsys, err := app.NewFilesystem()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer fsys.Close()
+
+				files, err := fsys.List("wzlqyes4orhoygb/") // demo3 storage prefix
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				for _, f := range files {
+					if strings.Contains(f.Key, "tmpfile_") {
+						t.Fatalf("Expected no uploaded batch files in storage, found %q", f.Key)
+					}
+				}
+			},
+		},
+		{
+			// Cancelled client request must stop the batch processing and not
+			// write any records.
+			Name:    "cancelled request stops the batch processing",
+			Method:  http.MethodPost,
+			URL:     "/api/batch",
+			Timeout: 200 * time.Millisecond,
+			Headers: map[string]string{
+				// test@example.com, _superusers
+				"Authorization": "eyJhbGciOiJIUzI1NiJ9.eyJpZCI6InN5d2JoZWNuaDQ2cmhtMCIsInR5cGUiOiJhdXRoIiwiY29sbGVjdGlvbklkIjoicGJjXzMxNDI2MzU4MjMiLCJleHAiOjI1MjQ2MDQ0NjEsInJlZnJlc2hhYmxlIjp0cnVlfQ.UXgO3j-0BumcugrFjbd7j0M4MQvbrLggLlcu_YNGjoY",
+			},
+			Body: strings.NewReader(`{
+				"requests": [
+					{"method":"POST", "url":"/api/collections/demo2/records", "body": {"title": "batch_cancel_1"}},
+					{"method":"POST", "url":"/api/collections/demo2/records", "body": {"title": "batch_cancel_2"}}
+				]
+			}`),
+			BeforeTestFunc: func(t testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				app.Settings().Batch.Timeout = 30 // rely on the client context cancel
+
+				BindBlockingBatchHook(t, app, "demo2", 2500*time.Millisecond)
+				app.Store().Set("batchTest_start", time.Now())
+			},
+			ExpectedStatus: 400,
+			ExpectedContent: []string{
+				`"data":{}`,
+			},
+			ExpectedEvents: map[string]int{
+				"*":                     0,
+				"OnBatchRequest":        1,
+				"OnRecordCreateRequest": 1,
+				"OnRecordCreate":        0,
+				"OnModelCreate":         0,
+				"OnRecordCreateExecute": 0,
+				"OnModelCreateExecute":  0,
+			},
+			AfterTestFunc: func(t testing.TB, app *tests.TestApp, res *http.Response) {
+				assertBatchWaitedForInFlightHook(t, app, 2500*time.Millisecond)
+
+				records, err := app.FindRecordsByFilter("demo2", `title~"batch_cancel"`, "", 0, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if len(records) != 0 {
+					t.Fatalf("Expected no records to be persisted, got %d", len(records))
+				}
+			},
+		},
+		{
+			// Short timeout over an already running hook must not lose the
+			// success order of the completed requests.
+			Name:   "successful order is preserved on non-cancelled batch",
+			Method: http.MethodPost,
+			URL:    "/api/batch",
+			Headers: map[string]string{
+				// test@example.com, _superusers
+				"Authorization": "eyJhbGciOiJIUzI1NiJ9.eyJpZCI6InN5d2JoZWNuaDQ2cmhtMCIsInR5cGUiOiJhdXRoIiwiY29sbGVjdGlvbklkIjoicGJjXzMxNDI2MzU4MjMiLCJleHAiOjI1MjQ2MDQ0NjEsInJlZnJlc2hhYmxlIjp0cnVlfQ.UXgO3j-0BumcugrFjbd7j0M4MQvbrLggLlcu_YNGjoY",
+			},
+			Body: strings.NewReader(`{
+				"requests": [
+					{"method":"POST", "url":"/api/collections/demo2/records", "body": {"title": "batch_order_1"}},
+					{"method":"POST", "url":"/api/collections/demo2/records", "body": {"title": "batch_order_2"}},
+					{"method":"POST", "url":"/api/collections/demo2/records", "body": {"title": "batch_order_3"}}
+				]
+			}`),
+			BeforeTestFunc: func(t testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				app.Settings().Batch.Timeout = 5
+			},
+			ExpectedStatus: 200,
+			ExpectedContent: []string{
+				`"title":"batch_order_1"`,
+				`"title":"batch_order_2"`,
+				`"title":"batch_order_3"`,
+			},
+			AfterTestFunc: func(t testing.TB, app *tests.TestApp, res *http.Response) {
+				// the results are expected in the same order as the submitted requests
+				body, err := io.ReadAll(res.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				first := strings.Index(string(body), `"batch_order_1"`)
+				second := strings.Index(string(body), `"batch_order_2"`)
+				third := strings.Index(string(body), `"batch_order_3"`)
+
+				if first < 0 || second < 0 || third < 0 || !(first < second && second < third) {
+					t.Fatalf("Expected results in the original request order, got\n%s", body)
+				}
+			},
+		},
 	}
 
 	for _, scenario := range scenarios {
 		scenario.Test(t)
+	}
+}
+
+// batchBlockingHookTimeout is the max wait for a released blocking batch hook
+// to fully exit before the test is considered failed.
+const batchBlockingHookTimeout = 5 * time.Second
+
+// BindBlockingBatchHook binds a record create request hook for the provided
+// collection that blocks for blockFor duration and then records whether its
+// following e.Next() chain was allowed to proceed.
+//
+// The flags are stored in the app store so that the test could verify that:
+//   - the next internal request was not started after the batch was cancelled;
+//   - the already started request didn't continue with its create processing.
+func BindBlockingBatchHook(t testing.TB, app *tests.TestApp, collection string, blockFor time.Duration) {
+	app.OnRecordCreateRequest(collection).BindFunc(func(e *core.RecordRequestEvent) error {
+		time.Sleep(blockFor)
+
+		// the context must be already cancelled at this point
+		if e.Request.Context().Err() != nil {
+			app.Store().Set("batchTest_cancelledAfterHook", true)
+		}
+
+		return e.Next()
+	})
+}
+
+// assertBatchWaitedForInFlightHook verifies that the blocked hook was released
+// before the batch response was written (aka. the transaction waited for the
+// already started internal request before exiting).
+func assertBatchWaitedForInFlightHook(t testing.TB, app *tests.TestApp, blockFor time.Duration) {
+	start, _ := app.Store().Get("batchTest_start").(time.Time)
+	if start.IsZero() {
+		t.Fatal("missing batch test start time")
+	}
+
+	elapsed := time.Since(start)
+	if elapsed < blockFor {
+		t.Fatalf("Expected the batch to wait at least %v for the in-flight hook, returned after %v", blockFor, elapsed)
+	}
+
+	if v, _ := app.Store().Get("batchTest_cancelledAfterHook").(bool); !v {
+		t.Fatal("Expected the in-flight hook request context to be cancelled")
+	}
+
+	// ensure that the released hook didn't leak its create processing
+	if recCalls := app.EventCalls["OnRecordCreate"]; recCalls != 0 {
+		t.Fatalf("Expected no OnRecordCreate calls after the cancelled hook, got %d", recCalls)
+	}
+
+	assertNoLingeringBatchGoroutines(t)
+}
+
+// assertNoLingeringBatchGoroutines ensures that no batch processing goroutines
+// are still running once the batch request has returned.
+func assertNoLingeringBatchGoroutines(t testing.TB) {
+	t.Helper()
+
+	deadline := time.Now().Add(2 * time.Second)
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		stacks := string(buf[:n])
+
+		if !strings.Contains(stacks, "batchProcessor") &&
+			!strings.Contains(stacks, "processInternalRequest") {
+			return
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("Detected lingering batch goroutines after the request completion:\n%s", stacks)
+		}
+
+		time.Sleep(10 * time.Millisecond)
 	}
 }

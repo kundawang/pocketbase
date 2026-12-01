@@ -282,6 +282,12 @@ func (form *RecordUpsert) DrySubmit(callback func(txApp core.App, drySavedRecord
 
 // Submit validates the form specific validations and attempts to save the form record.
 func (form *RecordUpsert) Submit() error {
+	// don't perform any further db/file operations if the form context
+	// was cancelled (e.g. batch timeout or client disconnect)
+	if err := form.ctx.Err(); err != nil {
+		return err
+	}
+
 	err := form.validateFormFields()
 	if err != nil {
 		return err
