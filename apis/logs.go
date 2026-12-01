@@ -2,6 +2,7 @@ package apis
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
@@ -19,6 +20,12 @@ func bindLogsApi(app core.App, rg *router.RouterGroup[*core.RequestEvent]) {
 	sub.GET("", logsList)
 	sub.DELETE("", logsTruncate)
 	sub.GET("/stats", logsStats)
+	sub.GET("/preview", logsPreview)
+	sub.POST("/preview", logsPreviewPost)
+	sub.GET("/clean/preview", logsPreview)
+	sub.GET("/cleanup/preview", logsPreview)
+	sub.POST("/clean", logsCleanupConfirm)
+	sub.POST("/cleanup", logsCleanupConfirm)
 	sub.GET("/{id}", logsView)
 }
 
@@ -78,17 +85,38 @@ func logsView(e *core.RequestEvent) error {
 }
 
 func logsTruncate(e *core.RequestEvent) error {
-	// delete all rows directly (aka. no model hooks will be fired)
-	_, err := e.App.AuxNonconcurrentDB().Delete((&core.Log{}).TableName(), nil).Execute()
-	if err != nil {
-		return e.InternalServerError("Failed to truncate all logs.", err)
+	filterRaw := e.Request.URL.Query().Get(search.FilterQueryParam)
+
+	// No filter condition: preserve the legacy "delete all logs" behavior
+	// (204 No Content, direct table delete and best-effort VACUUM).
+	if strings.TrimSpace(filterRaw) == "" {
+		// delete all rows directly (aka. no model hooks will be fired)
+		_, err := e.App.AuxNonconcurrentDB().Delete((&core.Log{}).TableName(), nil).Execute()
+		if err != nil {
+			return e.InternalServerError("Failed to truncate all logs.", err)
+		}
+
+		// try to free the unused disk space
+		err = e.App.AuxVacuum()
+		if err != nil {
+			e.App.Logger().Warn("Failed to VACUUM aux database", "error", err)
+		}
+
+		return e.NoContent(http.StatusNoContent)
 	}
 
-	// try to free the unused disk space
-	err = e.App.AuxVacuum()
+	// Selective cleanup: validate the filter first so that an invalid
+	// filter can never trigger a deletion. The same filter syntax and
+	// allowed fields as the list endpoint are reused.
+	expr, err := resolveLogsFilter(filterRaw)
 	if err != nil {
-		e.App.Logger().Warn("Failed to VACUUM aux database", "error", err)
+		return e.BadRequestError("Invalid filter format.", err)
 	}
 
-	return e.NoContent(http.StatusNoContent)
+	result, err := e.App.DeleteLogs(expr, logsBatchSize(e, nil))
+	if err != nil {
+		return e.InternalServerError("Failed to delete logs matching the filter.", err)
+	}
+
+	return e.JSON(http.StatusOK, result)
 }

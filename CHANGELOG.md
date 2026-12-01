@@ -1,3 +1,11 @@
+## Unreleased
+
+- Added superuser-only selective logs cleanup with preview:
+    - `GET /api/logs/preview` (also aliased as `GET /api/logs/clean/preview`, `GET /api/logs/cleanup/preview` and `POST /api/logs/preview`) reuses the `GET /api/logs` filter syntax and returns the matching `count` together with the earliest and latest `created` times (`null` bounds when nothing matches).
+    - `DELETE /api/logs` now accepts the same `filter` query parameter: a non-empty valid filter deletes the matching logs in bounded primary-key batches (`batchSize`, default `1000`, clamped to `10000`) and returns `{ "deleted", "batches", "batchSize" }`; an invalid filter returns `400` and never deletes anything.
+    - Added `POST /api/logs/clean` (and `POST /api/logs/cleanup`) as the explicit confirm action, accepting the filter and batch size via JSON/form body or query parameters and supporting `dryRun`; it requires a non-empty filter.
+    - `DELETE /api/logs` without a filter keeps the previous full truncate behavior exactly (`204 No Content`, direct table delete and best-effort `VACUUM`).
+
 ## v0.40.5
 
 - Minor improvements for the JSVM migration error handling:

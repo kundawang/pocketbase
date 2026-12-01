@@ -383,6 +383,15 @@ type App interface {
 	// LogsStatsItem returns hourly grouped logs statistics.
 	LogsStats(expr dbx.Expression) ([]*LogsStatsItem, error)
 
+	// LogsPreview returns a read-only summary (matching count and earliest/
+	// latest created times) of the logs matching expr. A nil expr matches
+	// all logs.
+	LogsPreview(expr dbx.Expression, batchSize int) (*LogsPreview, error)
+
+	// DeleteLogs deletes the logs matching expr in bounded primary-key
+	// batches and returns the deleted count and number of batches.
+	DeleteLogs(expr dbx.Expression, batchSize int) (*LogsCleanupResult, error)
+
 	// DeleteOldLogs delete all logs that are created before createdBefore.
 	DeleteOldLogs(createdBefore time.Time) error
 
