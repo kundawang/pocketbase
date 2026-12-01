@@ -251,6 +251,18 @@ func TestBackupUpload(t *testing.T) {
 			}
 		}()
 	}
+
+	// the "valid file" scenario must upload an archive that passes the
+	// pre-upload backup structure validation (at least a root data.db)
+	validBackupBody, validBackupContentType := acceptanceMultipart(
+		t,
+		"test",
+		acceptanceValidBackupZip(t, nil),
+	)
+	bodies[4] = body{
+		buffer:      validBackupBody,
+		contentType: validBackupContentType,
+	}
 	// ---
 
 	scenarios := []tests.ApiScenario{

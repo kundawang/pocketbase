@@ -110,6 +110,52 @@ func TestRestoreBackup(t *testing.T) {
 	}
 }
 
+// TestCreateBackupPassesUploadValidation ensures that archives produced by
+// CreateBackup (the exact restore format) pass the streaming pre-upload
+// backup validator with its production limits.
+func TestCreateBackupPassesUploadValidation(t *testing.T) {
+	app, _ := tests.NewTestApp()
+	defer app.Cleanup()
+
+	const name = "upload-check.zip"
+
+	if err := app.CreateBackup(context.Background(), name); err != nil {
+		t.Fatalf("Failed to create backup: %v", err)
+	}
+
+	zipPath := filepath.Join(app.DataDir(), core.LocalBackupsDirName, name)
+
+	f, err := os.Open(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := archive.ValidateBackup(f, info.Size(), archive.DefaultBackupValidationOptions())
+	if err != nil {
+		t.Fatalf("Expected the generated backup to pass upload validation, got: %v", err)
+	}
+
+	if report.Files == 0 {
+		t.Fatal("Expected at least one regular file entry in the backup")
+	}
+
+	foundDataDB := false
+	for _, required := range report.RequiredFound {
+		if required == "data.db" {
+			foundDataDB = true
+		}
+	}
+	if !foundDataDB {
+		t.Fatalf("Expected data.db in validated required files, got %v", report.RequiredFound)
+	}
+}
+
 // -------------------------------------------------------------------
 
 func verifyBackupContent(app core.App, path string) error {
