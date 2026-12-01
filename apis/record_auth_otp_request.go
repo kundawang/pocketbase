@@ -57,59 +57,59 @@ func recordRequestOTP(e *core.RequestEvent) error {
 			return fmt.Errorf("missing or invalid %s OTP auth record with email %s", collection.Name, form.Email)
 		}
 
-		var otp *core.OTP
-
-		// limit the new OTP creations for a single user
-		if !e.App.IsDev() {
-			otps, err := e.App.FindAllOTPsByRecord(e.Record)
-			if err != nil {
-				return firstApiError(err, e.InternalServerError("Failed to fetch previous record OTPs.", err))
-			}
-
-			totalRecent := 0
-			for _, existingOTP := range otps {
-				if !existingOTP.HasExpired(collection.OTP.DurationTime()) {
-					totalRecent++
-				}
-				// use the last issued one
-				if totalRecent > 9 {
-					otp = otps[0] // otps are DESC sorted
-					e.App.Logger().Warn(
-						"Too many OTP requests - reusing the last issued",
-						"email", form.Email,
-						"recordId", e.Record.Id,
-						"otpId", existingOTP.Id,
-					)
-					break
-				}
-			}
+		// Atomically decide the outcome for this account: enforce the OTP
+		// capacity by reusing the newest recent OTP once the quota is reached,
+		// or create and persist a new OTP. The per-account lock together with
+		// the transactional check prevents concurrent requests for the same
+		// account from both seeing the quota as available and signing out
+		// multiple codes and emails.
+		// ---
+		otp, created, err := core.ResolveOTPForRecord(
+			e.App,
+			e.Record,
+			e.Password,
+			collection.OTP.DurationTime(),
+			!e.App.IsDev(),
+		)
+		if err != nil {
+			return firstApiError(err, e.InternalServerError("Failed to resolve the OTP request.", err))
 		}
 
-		if otp == nil {
-			// create new OTP
-			// ---
-			otp = core.NewOTP(e.App)
-			otp.SetCollectionRef(e.Record.Collection().Id)
-			otp.SetRecordRef(e.Record.Id)
-			otp.SetPassword(e.Password)
-			err = e.App.Save(otp)
-			if err != nil {
-				return err
-			}
+		otpId := otp.Id
 
-			// send OTP email
-			// (in the background as a very basic timing attacks and emails enumeration protection)
+		if created {
+			// send OTP email in the background as a very basic timing attacks
+			// and emails enumeration protection (the HTTP response must not
+			// wait for the mail delivery)
 			// ---
+			password := e.Password
+			authRecord := e.Record
+			app := originalApp
+
 			routine.FireAndForget(func() {
-				err = mails.SendRecordOTP(originalApp, e.Record, otp.Id, e.Password)
-				if err != nil {
-					originalApp.Logger().Error("Failed to send OTP email", "error", errors.Join(err, originalApp.Delete(otp)))
+				sendErr := mails.SendRecordOTP(app, authRecord, otpId, password)
+				if sendErr == nil {
+					return
+				}
+
+				app.Logger().Error("Failed to send OTP email", "error", sendErr, "otpId", otpId)
+
+				// Remove the OTP so that a code that was never delivered
+				// cannot remain linked to the account and be reused by a
+				// later over-quota request. The deletion is serialized with
+				// the same per-account decision lock.
+				if delErr := core.DeleteUndeliveredOTP(app, otp); delErr != nil {
+					app.Logger().Error(
+						"Failed to delete the undelivered OTP",
+						"error", errors.Join(sendErr, delErr),
+						"otpId", otpId,
+					)
 				}
 			})
 		}
 
 		return execAfterSuccessTx(true, e.App, func() error {
-			return e.JSON(http.StatusOK, map[string]string{"otpId": otp.Id})
+			return e.JSON(http.StatusOK, map[string]string{"otpId": otpId})
 		})
 	})
 }
