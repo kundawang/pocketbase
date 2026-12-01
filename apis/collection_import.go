@@ -25,34 +25,63 @@ func collectionsImport(e *core.RequestEvent) error {
 	event.RequestEvent = e
 	event.CollectionsData = form.Collections
 	event.DeleteMissing = form.DeleteMissing
+	event.DryRun = form.DryRun
+	event.ExpectedSchemaVersion = form.ExpectedSchemaVersion
 
 	return event.App.OnCollectionsImportRequest().Trigger(event, func(e *core.CollectionsImportRequestEvent) error {
-		importErr := e.App.ImportCollections(e.CollectionsData, form.DeleteMissing)
+		// dry-run - only generate a preview plan without persisting any changes
+		if e.DryRun {
+			plan, planErr := e.App.PlanCollectionsImport(e.CollectionsData, e.DeleteMissing)
+			if planErr == nil {
+				return e.JSON(http.StatusOK, plan)
+			}
+
+			return collectionsImportError(e.RequestEvent, planErr)
+		}
+
+		importErr := e.App.ImportCollectionsWithOptions(e.CollectionsData, core.ImportCollectionsOptions{
+			DeleteMissing:         e.DeleteMissing,
+			ExpectedSchemaVersion: e.ExpectedSchemaVersion,
+		})
 		if importErr == nil {
 			return execAfterSuccessTx(true, e.App, func() error {
 				return e.NoContent(http.StatusNoContent)
 			})
 		}
 
-		// validation failure
-		var validationErrors validation.Errors
-		if errors.As(importErr, &validationErrors) {
-			return e.BadRequestError("Failed to import collections.", validationErrors)
+		// stale plan (the collections schema was changed after the plan was generated)
+		if errors.Is(importErr, core.ErrStaleCollectionsImportPlan) {
+			return NewApiError(http.StatusConflict, "Failed to import collections.", validation.Errors{"collections": validation.NewError(
+				"validation_stale_collections_import_plan",
+				"The submitted import plan is stale because the collections schema has changed after the plan was generated. Please regenerate the plan and try again.",
+			)})
 		}
 
-		// generic/db failure
-		return e.BadRequestError("Failed to import collections.", validation.Errors{"collections": validation.NewError(
-			"validation_collections_import_failure",
-			"Failed to import the collections configuration. Raw error:\n"+importErr.Error(),
-		)})
+		return collectionsImportError(e.RequestEvent, importErr)
 	})
+}
+
+func collectionsImportError(e *core.RequestEvent, err error) error {
+	// validation failure
+	var validationErrors validation.Errors
+	if errors.As(err, &validationErrors) {
+		return e.BadRequestError("Failed to import collections.", validationErrors)
+	}
+
+	// generic/db failure
+	return e.BadRequestError("Failed to import collections.", validation.Errors{"collections": validation.NewError(
+		"validation_collections_import_failure",
+		"Failed to import the collections configuration. Raw error:\n"+err.Error(),
+	)})
 }
 
 // -------------------------------------------------------------------
 
 type collectionsImportForm struct {
-	Collections   []map[string]any `form:"collections" json:"collections"`
-	DeleteMissing bool             `form:"deleteMissing" json:"deleteMissing"`
+	Collections           []map[string]any `form:"collections" json:"collections"`
+	DeleteMissing         bool             `form:"deleteMissing" json:"deleteMissing"`
+	DryRun                bool             `form:"dryRun" json:"dryRun"`
+	ExpectedSchemaVersion string           `form:"expectedSchemaVersion" json:"expectedSchemaVersion"`
 }
 
 func (form *collectionsImportForm) validate() error {

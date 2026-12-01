@@ -1,5 +1,10 @@
 ## v0.40.5
 
+- Added dry-run support to the collections import API (`PUT /api/collections/import`).
+    _Sending `"dryRun":true` returns a preview plan with the creates, updates, deletes and the potential data loss (deleted records, dropped/retyped fields, inbound relation references) that the import would apply, without persisting any database, migrations or cache changes._
+    _The plan includes the collections `schemaVersion` it was generated against and it can be submitted as `expectedSchemaVersion` when executing the import to reject stale plans in case the collections schema was changed in the meantime (e.g. by another admin)._
+    _The new `app.PlanCollectionsImport()`, `app.ImportCollectionsWithOptions()` and `app.CollectionsSchemaVersion()` helpers are also available for programmatic use._
+
 - Minor improvements for the JSVM migration error handling:
     - Included the recovered panic stack trace of `routine.SafeWrap` in the returned error (max 2KB).
     - Wrap the individual `up`/`down` JSVM migration arguments in `routine.SafeWrap` so that in case of panic we can still print the failed js migration filename.

@@ -449,6 +449,16 @@ type CollectionsImportRequestEvent struct {
 
 	CollectionsData []map[string]any
 	DeleteMissing   bool
+
+	// DryRun indicates that the import shouldn't persist any changes
+	// and instead should only return a preview plan of the changes
+	// (see [App.PlanCollectionsImport]).
+	DryRun bool
+
+	// ExpectedSchemaVersion, when non-empty, requires the current collections
+	// schema version to match it for the import to be executed
+	// (see [ImportCollectionsOptions.ExpectedSchemaVersion]).
+	ExpectedSchemaVersion string
 }
 
 type CollectionRequestEvent struct {
